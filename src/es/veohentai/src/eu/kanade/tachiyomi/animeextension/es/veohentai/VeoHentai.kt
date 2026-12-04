@@ -15,9 +15,14 @@ import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.utils.AnimeHttpLegacySource
 import keiyoushi.utils.getPreferencesLazy
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.io.IOException
 
 @Source
 abstract class VeoHentai :
@@ -36,101 +41,185 @@ abstract class VeoHentai :
         private const val PREF_SERVER_KEY = "preferred_server"
         private const val PREF_SERVER_DEFAULT = "VeoHentai"
         private val SERVER_LIST = arrayOf("VeoHentai")
+
+        private const val WATCH_PREFIX = "/ver/"
+        private const val SERIES_PREFIX = "/serie/"
+        private const val PLAYER_HOST = "hentaiplayer.com"
+        private const val PLAYER_HELP = "Abre el episodio en WebView para reproducirlo y completa la verificación si aparece."
+        private const val CARD_LINKS = "a[href^=/ver/], a[href^=/serie/]"
+        private val PAGE_PATH = Regex("""/page/(\d+)/?$""")
+        private val EPISODE_NUMBER = Regex("""(?:episodio|cap[ií]tulo)\s+(\d+(?:[.,]\d+)?)""", RegexOption.IGNORE_CASE)
+    }
+
+    override fun getAnimeUrl(anime: SAnime): String = contentUrl(anime.url)
+
+    override fun getEpisodeUrl(episode: SEpisode): String = contentUrl(episode.url)
+
+    override fun animeDetailsRequest(anime: SAnime) = GET(getAnimeUrl(anime), headers)
+
+    override fun episodeListRequest(anime: SAnime) = GET(getAnimeUrl(anime), headers)
+
+    override fun videoListRequest(episode: SEpisode) = GET(getEpisodeUrl(episode), headers)
+
+    private fun contentUrl(value: String): String {
+        val uri = baseUrl.toHttpUrl().resolve(value) ?: throw IOException("Enlace de VeoHentai no válido.")
+        val path = uri.encodedPath.trim('/')
+        return if (path.isNotEmpty() && '/' !in path) {
+            // Library entries saved before the redesign used /<slug>/.
+            uri.newBuilder().encodedPath("$WATCH_PREFIX$path/").build().toString()
+        } else {
+            uri.toString()
+        }
     }
 
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()
-        val animeDetails = SAnime.create().apply {
-            title = document.selectFirst(".pb-2 h1")?.text()?.trim() ?: ""
+        val firstGenre = document.selectFirst("main a[href^=/genero/]")
+        return SAnime.create().apply {
+            title = document.selectFirst("h1")?.text().orEmpty()
             status = SAnime.UNKNOWN
-            description = document.select(".entry-content p").joinToString { it.text() }
-            genre = document.select(".tags a").joinToString { it.text() }
-            thumbnail_url = document.selectFirst("#thumbnail-post img")?.getImageUrl()
-            document.select(".gap-4 div").map { it.text() }.map { textContent ->
-                when {
-                    "Marca" in textContent -> author = textContent.substringAfter("Marca").trim()
-                }
-            }
+            description = document.selectFirst("meta[property=og:description]")?.attr("content")
+            genre = firstGenre?.parent()?.select("a[href^=/genero/]")?.joinToString { it.text() }
+            thumbnail_url = document.selectFirst("meta[property=og:image]")?.absUrl("content")?.takeIf(String::isNotBlank)
         }
-        return animeDetails
     }
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/mas-visitados/page/$page", headers)
+    override fun popularAnimeRequest(page: Int) = GET(
+        "$baseUrl/explorar/?orden=vistas" + if (page > 1) "&pagina=$page" else "",
+        headers,
+    )
 
     override fun popularAnimeParse(response: Response): AnimesPage {
         val document = response.asJsoup()
-        val elements = document.select(".gap-6 a")
-        val nextPage = document.select(".nav-links a:contains(Next)").any()
-        val animeList = elements.map { element ->
+        val animeList = (document.selectFirst("main") ?: document).cards().map { card ->
             SAnime.create().apply {
-                title = element.selectFirst("h2")?.text()?.trim() ?: ""
-                thumbnail_url = element.selectFirst("img:not([class*=cover])")?.getImageUrl()
-                setUrlWithoutDomain(element.attr("abs:href"))
+                title = card.selectFirst("h2, h3, h4")!!.text()
+                thumbnail_url = card.selectFirst("img")?.absUrl("src")?.takeIf(String::isNotBlank)
+                setUrlWithoutDomain(card.absUrl("href"))
             }
+        }
+        val currentUrl = response.request.url
+        val nextPage = animeList.isNotEmpty() && document.select("nav[aria-label=Paginación] a[href]").any { link ->
+            val nextUrl = link.absUrl("href").toHttpUrlOrNull()
+            nextUrl != null && nextUrl.host == currentUrl.host && pageNumber(nextUrl) > pageNumber(currentUrl)
         }
         return AnimesPage(animeList, nextPage)
     }
 
+    private fun Element.cards(): List<Element> = select(CARD_LINKS)
+        .filter { it.selectFirst("h2, h3, h4")?.text()?.isNotBlank() == true && it.selectFirst("img[src]") != null }
+        .distinctBy { it.absUrl("href") }
+
+    private fun pageNumber(url: HttpUrl): Int = url.queryParameter("pagina")?.toIntOrNull()
+        ?: PAGE_PATH.find(url.encodedPath)?.groupValues?.get(1)?.toIntOrNull()
+        ?: 1
+
     override fun latestUpdatesParse(response: Response) = popularAnimeParse(response)
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/page/$page", headers)
+    override fun latestUpdatesRequest(page: Int) = GET(pagedUrl("$baseUrl/", page), headers)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val filterList = if (filters.isEmpty()) getFilterList() else filters
-        val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
-
-        return when {
-            query.isNotBlank() -> GET("$baseUrl/page/$page/?s=$query", headers)
-            genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}/page/$page", headers)
-            else -> popularAnimeRequest(page)
+        val genre = filters.filterIsInstance<GenreFilter>().firstOrNull()?.toUriPart().orEmpty()
+        if (query.isNotBlank()) {
+            val url = "$baseUrl/buscar/".toHttpUrl().newBuilder().addQueryParameter("q", query)
+            if (page > 1) url.addQueryParameter("pagina", page.toString())
+            return GET(url.build().toString(), headers)
         }
+        if (genre.isNotEmpty()) return GET(pagedUrl("$baseUrl/$genre/", page), headers)
+        return popularAnimeRequest(page)
     }
+
+    private fun pagedUrl(url: String, page: Int): String = if (page == 1) url else "${url}page/$page/"
 
     override fun searchAnimeParse(response: Response) = popularAnimeParse(response)
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-        return listOf(
-            SEpisode.create().apply {
+        val path = response.request.url.encodedPath
+        if (path.startsWith(WATCH_PREFIX)) {
+            val episode = SEpisode.create().apply {
                 episode_number = 1f
                 name = "Capítulo"
                 setUrlWithoutDomain(document.location())
-            },
-        )
+            }
+            return listOf(episode)
+        }
+        if (!path.startsWith(SERIES_PREFIX)) return emptyList()
+
+        // The server streams the episode grid outside the initial <main> fragment.
+        return document.cards().filter { it.attr("href").startsWith(WATCH_PREFIX) }.mapIndexed { index, card ->
+            SEpisode.create().apply {
+                name = card.selectFirst("h2, h3, h4")!!.text()
+                episode_number = EPISODE_NUMBER.find(name)?.groupValues?.get(1)?.replace(',', '.')?.toFloatOrNull()
+                    ?: (index + 1).toFloat()
+                setUrlWithoutDomain(card.absUrl("href"))
+            }
+        }.sortedByDescending { it.episode_number }
     }
 
     override fun videoListParse(response: Response): List<Video> {
         val document = response.asJsoup()
-        val frame = document.selectFirst("iframe[webkitallowfullscreen]")
-        val src = frame?.attr("abs:src")?.takeIf { !it.startsWith("about") }
-        val dataLitespeedSrc = frame?.attr("data-litespeed-src")?.takeIf { !it.startsWith("about") }
-        val link = when {
-            src != null -> src
-            dataLitespeedSrc != null -> dataLitespeedSrc
-            else -> return emptyList()
+        val embed = document.select("iframe[src]").firstNotNullOfOrNull {
+            it.absUrl("src").toHttpUrlOrNull()?.takeIf { url ->
+                url.isHttps && url.host == PLAYER_HOST && url.encodedPath.startsWith("/v/")
+            }
+        } ?: throw IOException("No se encontró un reproductor. $PLAYER_HELP")
+
+        val serverList = loadPlayer(embed)
+        val player = serverList.selectFirst(".servers li[data-id]")?.absUrl("data-id")?.toHttpUrlOrNull()
+            ?.takeIf { it.isHttps && it.host == PLAYER_HOST }
+            ?.let { loadPlayer(it, serverList.location()) }
+            ?: serverList
+
+        val script = player.select("script:containsData(jwplayer)").joinToString("\n") { it.data() }
+        val playerUrl = player.location().toHttpUrlOrNull() ?: throw IOException(PLAYER_HELP)
+        val subtitles = playerEntries(script, "tracks").mapNotNull { entry ->
+            val kind = playerField(entry, "kind")
+            if (kind != null && kind !in listOf("captions", "subtitles")) return@mapNotNull null
+            val url = playerField(entry, "file")?.let(playerUrl::resolve)?.takeIf { it.isHttps }
+                ?: return@mapNotNull null
+            Track(url.toString(), playerField(entry, "label") ?: playerField(entry, "srclang") ?: "Subtítulos")
         }
 
-        val docPlayer = client.newCall(GET(link)).execute().asJsoup()
-        val dataId = docPlayer.selectFirst("[data-id]")?.attr("data-id") ?: return emptyList()
-        val host = docPlayer.location().toHttpUrl().host
-        val realPlayer = client.newCall(GET("https://$host$dataId")).execute().asJsoup()
-        val scriptPlayer = realPlayer.selectFirst("script:containsData(jwplayer.key)")?.data() ?: return emptyList()
-
-        val subs = scriptPlayer.substringAfter("tracks:").substringBefore("]").getItems().map {
-            it.substringAfter("file\": \"").substringAfter("file: \"").substringBefore("\"") to
-                it.substringAfter("label\": \"").substringAfter("label: \"").substringBefore("\"")
-        }.filter { (file, _) -> file.isNotEmpty() }.map { (file, label) -> Track(file, label) }
-
-        return scriptPlayer.substringAfter("sources:").substringBefore("]").getItems().map {
-            val file = it.substringAfter("file\": \"").substringAfter("file: \"").substringBefore("\"")
-            val type = when {
-                file.contains(".m3u") -> "HSL"
-                file.contains(".mp4") -> "MP4"
-                else -> ""
+        val sources = player.select("video[src], video source[src]").map { it.absUrl("src") to it.attr("label") } +
+            playerEntries(script, "sources").mapNotNull { entry ->
+                playerField(entry, "file")?.let { it to playerField(entry, "label").orEmpty() }
             }
-            Video(videoUrl = file, videoTitle = "VeoHentai:$type", subtitleTracks = subs)
+        val videos = sources.mapNotNull { (file, quality) ->
+            val url = file.takeIf(String::isNotBlank)?.let(playerUrl::resolve)?.takeIf { it.isHttps }
+                ?: return@mapNotNull null
+            val type = when (url.encodedPath.substringAfterLast('.').lowercase()) {
+                "m3u8" -> "HLS"
+                "mp4" -> "MP4"
+                else -> "Video"
+            }
+            val referer = if (url.host == playerUrl.host) playerUrl else playerUrl.resolve("/")!!
+            Video(
+                videoUrl = url.toString(),
+                videoTitle = "VeoHentai - ${quality.ifBlank { type }}",
+                headers = headers.newBuilder().set("Referer", referer.toString()).build(),
+                subtitleTracks = subtitles,
+            )
+        }
+        if (videos.isEmpty()) throw IOException(PLAYER_HELP)
+        return videos.distinctBy { it.videoUrl }
+    }
+
+    private fun loadPlayer(url: HttpUrl, referer: String? = null): Document {
+        val playerHeaders = referer?.let { headers.newBuilder().set("Referer", it).build() } ?: headers
+        return client.newCall(GET(url.toString(), playerHeaders)).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("El reproductor respondió HTTP ${response.code}. $PLAYER_HELP")
+            response.asJsoup()
         }
     }
+
+    private fun playerEntries(script: String, key: String): List<String> {
+        val entries = Regex("""\b$key["']?\s*:\s*\[([^]]*)]""").find(script)?.groupValues?.get(1).orEmpty()
+        return Regex("""\{([^}]*)}""").findAll(entries).map { it.groupValues[1] }.toList()
+    }
+
+    private fun playerField(entry: String, key: String): String? = Regex("""\b$key["']?\s*:\s*(["'])(.*?)\1""").find(entry)
+        ?.groupValues?.get(2)?.replace("\\/", "/")?.takeIf(String::isNotBlank)
 
     override fun List<Video>.sortVideos(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
@@ -145,7 +234,7 @@ abstract class VeoHentai :
     }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("La busqueda por texto ignora el filtro"),
+        AnimeFilter.Header("La búsqueda por texto ignora el filtro"),
         GenreFilter(),
     )
 
@@ -202,24 +291,6 @@ abstract class VeoHentai :
 
     private open class UriPartFilter(displayName: String, val vals: Array<Pair<String, String>>) : AnimeFilter.Select<String>(displayName, vals.map { it.first }.toTypedArray()) {
         fun toUriPart() = vals[state].second
-    }
-
-    protected open fun org.jsoup.nodes.Element.getImageUrl(): String? = when {
-        isValidUrl("data-src") -> attr("abs:data-src")
-        isValidUrl("data-lazy-src") -> attr("abs:data-lazy-src")
-        isValidUrl("srcset") -> attr("abs:srcset").substringBefore(" ")
-        isValidUrl("src") -> attr("abs:src")
-        else -> ""
-    }
-
-    protected open fun org.jsoup.nodes.Element.isValidUrl(attrName: String): Boolean {
-        if (!hasAttr(attrName)) return false
-        return !attr(attrName).contains("data:image/")
-    }
-
-    private fun String.getItems(): List<String> {
-        val pattern = "\\{([^}]*)\\}".toRegex()
-        return pattern.findAll(this).map { it.groupValues[1] }.toList()
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
