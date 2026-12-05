@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "VeoHentai"
-    versionCode = 4
+    versionCode = 5
     contentWarning = ContentWarning.NSFW
     libVersion = "14"
 
@@ -14,4 +14,8 @@ yuzono {
         lang = "es"
         baseUrl = "https://veohentai.com"
     }
+}
+
+dependencies {
+    compileOnly(libs.nanohttpd.fork)
 }

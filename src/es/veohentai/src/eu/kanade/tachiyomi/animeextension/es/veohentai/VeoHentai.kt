@@ -215,9 +215,11 @@ abstract class VeoHentai :
 
         if (coreUrl != null) {
             // Player nuevo: resuelve el reto de player-core-v2.php.
+            // El CDN rechaza el TLS de mpv, así que se reproduce a través del proxy local.
+            val videoUrl = extractCoreVideo(player, finalPlayerUrl, coreUrl)
             return listOf(
                 Video(
-                    videoUrl = extractCoreVideo(player, finalPlayerUrl, coreUrl),
+                    videoUrl = VeoHentaiProxy.proxyUrl(client, videoUrl, videoHeaders),
                     videoTitle = "VeoHentai - MP4",
                     headers = videoHeaders,
                     subtitleTracks = subtitles,
