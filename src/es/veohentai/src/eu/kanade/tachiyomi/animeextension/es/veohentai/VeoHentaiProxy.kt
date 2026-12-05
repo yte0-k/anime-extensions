@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.es.veohentai
 
 import android.util.Base64
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.nanohttpd.protocols.http.IHTTPSession
@@ -22,7 +23,7 @@ import java.io.InputStream
  */
 internal object VeoHentaiProxy {
     private const val PATH_PREFIX = "/stream/"
-    private const val RETRY_UA = "libmpv"
+    private const val CDN_DOMAIN = "1hanime.com"
     private val SKIPPED_REQUEST_HEADERS = setOf(
         "host",
         "connection",
@@ -82,7 +83,10 @@ internal object VeoHentaiProxy {
         String(
             Base64.decode(token, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
             Charsets.UTF_8,
-        ).takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        ).takeIf { raw ->
+            val url = raw.toHttpUrlOrNull() ?: return@takeIf false
+            url.host == CDN_DOMAIN || url.host.endsWith(".$CDN_DOMAIN")
+        }
     } catch (e: IllegalArgumentException) {
         null
     }
@@ -107,11 +111,14 @@ internal object VeoHentaiProxy {
 
             val requestHeaders = buildList<Pair<String, String>> {
                 session.headers.forEach { (name, value) ->
+                    // The extension headers replace mpv's own UA/Referer/Origin, which Cloudflare rejects.
+                    if (name.lowercase() !in SKIPPED_REQUEST_HEADERS && fallbackHeaders[name] == null) {
+                        add(name to value)
+                    }
+                }
+                fallbackHeaders.forEach { (name, value) ->
                     if (name.lowercase() !in SKIPPED_REQUEST_HEADERS) add(name to value)
                 }
-                addFallbackHeader("User-Agent")
-                addFallbackHeader("Referer")
-                addFallbackHeader("Origin")
             }
 
             val request = try {
@@ -125,14 +132,7 @@ internal object VeoHentaiProxy {
             }
 
             val upstream = try {
-                var response = client.newCall(request).execute()
-                if (response.code == 403 && response.header("Cf-Mitigated") != null) {
-                    response.close()
-                    response = client.newCall(
-                        request.newBuilder().header("User-Agent", RETRY_UA).build(),
-                    ).execute()
-                }
-                response
+                client.newCall(request).execute()
             } catch (e: Exception) {
                 return textResponse(502, "Bad Gateway", "No se pudo obtener el vídeo: ${e.message}")
             }
@@ -142,29 +142,32 @@ internal object VeoHentaiProxy {
                 override fun getRequestStatus() = upstream.code
             }
             val mimeType = upstream.body.contentType()?.toString() ?: "application/octet-stream"
-            val length = upstream.body.contentLength()
-            val data = if (method == "HEAD") {
+            val isHead = method == "HEAD"
+            // NanoHTTPD writes a body even for HEAD, so the HEAD response carries only its length.
+            val length = if (isHead) {
+                upstream.header("Content-Length")?.toLongOrNull() ?: -1
+            } else {
+                upstream.body.contentLength()
+            }
+            val data = if (isHead) {
                 upstream.close()
                 null
             } else {
                 ClosingInputStream(upstream.body.byteStream(), upstream)
             }
             val response = if (length >= 0) {
-                Response.newFixedLengthResponse(status, mimeType, data, length)
+                Response.newFixedLengthResponse(status, mimeType, data, if (isHead) 0 else length)
             } else {
                 Response.newChunkedResponse(status, mimeType, data)
+            }
+            if (isHead && length >= 0) {
+                response.addHeader("Content-Length", length.toString())
             }
             PASSED_RESPONSE_HEADERS.forEach { name ->
                 upstream.header(name)?.let { response.addHeader(name, it) }
             }
             response.setUseGzip(false)
             return response
-        }
-
-        private fun MutableList<Pair<String, String>>.addFallbackHeader(name: String) {
-            if (none { it.first.equals(name, ignoreCase = true) }) {
-                fallbackHeaders[name]?.let { add(name to it) }
-            }
         }
 
         private fun textResponse(code: Int, reason: String, message: String): Response {
