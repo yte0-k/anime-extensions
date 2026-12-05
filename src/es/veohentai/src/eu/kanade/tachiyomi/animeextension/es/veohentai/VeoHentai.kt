@@ -515,8 +515,8 @@ abstract class VeoHentai :
     }
 
     private fun playerEntries(script: String, key: String): List<String> {
-        val entries = Regex("""\b$key["']?\s*:\s*\[([^]]*)]""").find(script)?.groupValues?.get(1).orEmpty()
-        return Regex("""\{([^}]*)}""").findAll(entries).map { it.groupValues[1] }.toList()
+        val entries = Regex("""\b$key["']?\s*:\s*\[([^\]]*)\]""").find(script)?.groupValues?.get(1).orEmpty()
+        return Regex("""\{([^}]*)\}""").findAll(entries).map { it.groupValues[1] }.toList()
     }
 
     private fun playerField(entry: String, key: String): String? = Regex("""(?s)\b$key["']?\s*:\s*(["'])(.*?)\1""").find(entry)
