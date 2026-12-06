@@ -1,9 +1,11 @@
 package eu.kanade.tachiyomi.animeextension.es.veohentai
 
 import android.util.Base64
+import android.util.Log
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.nanohttpd.protocols.http.IHTTPSession
 import org.nanohttpd.protocols.http.NanoHTTPD
@@ -12,6 +14,7 @@ import org.nanohttpd.protocols.http.response.Response
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Serves the video from the core player through OkHttp on localhost.
@@ -22,6 +25,7 @@ import java.io.InputStream
  * localhost.
  */
 internal object VeoHentaiProxy {
+    private const val TAG = "VeoHentaiProxy"
     private const val PATH_PREFIX = "/stream/"
     private const val CDN_DOMAIN = "1hanime.com"
     private val SKIPPED_REQUEST_HEADERS = setOf(
@@ -64,10 +68,11 @@ internal object VeoHentaiProxy {
     }
 
     private fun start(client: OkHttpClient, preferredPort: Int, headers: Headers): ProxyServer {
+        val upstream = streamingClient(client)
         val ports = if (preferredPort > 0) listOf(preferredPort, 0) else listOf(0)
         var failure: Exception? = null
         for (port in ports) {
-            val candidate = ProxyServer(client, port, headers)
+            val candidate = ProxyServer(upstream, port, headers)
             try {
                 candidate.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
                 return candidate
@@ -78,6 +83,32 @@ internal object VeoHentaiProxy {
         }
         throw IllegalStateException("No se pudo iniciar el proxy de vídeo.", failure)
     }
+
+    /**
+     * The app's client has a CloudflareInterceptor that opens a WebView on a 403 and waits 30 s
+     * before failing, which breaks video URLs. Keep its cookies, DNS and proxy, but stream over a
+     * plain HTTP/1.1 connection without the interceptors.
+     */
+    private fun streamingClient(base: OkHttpClient): OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(base.cookieJar)
+        .dns(base.dns)
+        .proxy(base.proxy)
+        .proxySelector(base.proxySelector)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(0, TimeUnit.MILLISECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
+        .addNetworkInterceptor { chain ->
+            chain.proceed(
+                chain.request().newBuilder()
+                    .header("Accept-Encoding", "identity")
+                    .header("Connection", "close")
+                    .build(),
+            )
+        }
+        .build()
 
     private fun decodeTarget(token: String): String? = try {
         String(
@@ -134,7 +165,19 @@ internal object VeoHentaiProxy {
             val upstream = try {
                 client.newCall(request).execute()
             } catch (e: Exception) {
-                return textResponse(502, "Bad Gateway", "No se pudo obtener el vídeo: ${e.message}")
+                Log.e(TAG, "Upstream failed: ${request.url.host}${request.url.encodedPath}", e)
+                return textResponse(
+                    502,
+                    "Bad Gateway",
+                    "No se pudo obtener el vídeo (${e.javaClass.simpleName}): ${e.message}",
+                )
+            }
+            if (upstream.code !in 200..299) {
+                Log.w(
+                    TAG,
+                    "Upstream ${upstream.code} for ${request.url.host}${request.url.encodedPath} " +
+                        "cf=${upstream.header("Cf-Mitigated")}",
+                )
             }
 
             val status = object : IStatus {
